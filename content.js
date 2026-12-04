@@ -689,10 +689,14 @@
   // which leaves their own top and transform to the page, and sticky ones
   // through `top`, which only matters while they're stuck. Elements anchored
   // a little further in (a sticky tab strip under a fixed header) move too, so
-  // they stay clear of what's above them. Pages add and change these as they
-  // go, so look again after scrolling, resizing and DOM changes.
+  // they stay clear of what's above them. Absolute elements placed against the
+  // window rather than an ancestor ignore the margin too, and are moved the
+  // same way. Web apps that fill the window (PowerPoint and Word online) would
+  // be pushed off screen, so they give up the bar's height instead. Pages add
+  // and change these as they go, so look again after scrolling, resizing and
+  // DOM changes.
   const SHIFT_REACH = 160; // how far from the edge to look, in CSS pixels
-  const shifted = new Map(); // element -> [property, inline value, priority] to restore
+  const shifted = new Map(); // element -> [[property, inline value, priority]] to restore
   let shiftTimer = null;
   let shiftObserver = null;
   let shiftKey = ''; // the push style the shifts were made for
@@ -722,9 +726,7 @@
         for (let el of document.elementsFromPoint(x, y)) {
           // The element hit may be inside the fixed or sticky one.
           for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
-            if (el === host || seen.has(el)) break;
-            const { position } = getComputedStyle(el);
-            if (position === 'fixed' || position === 'sticky') break;
+            if (el === host || seen.has(el) || ignoresPush(el)) break;
           }
           if (!el || el === host || el === document.body || el === document.documentElement || seen.has(el)) continue;
           seen.add(el);
@@ -732,6 +734,16 @@
         }
       }
     }
+  }
+
+  function ignoresPush(el) {
+    const { position } = getComputedStyle(el);
+    if (position === 'fixed' || position === 'sticky') return true;
+    if (position !== 'absolute') return false;
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      if (getComputedStyle(p).position !== 'static') return false;
+    }
+    return true;
   }
 
   function shiftElement(el, side, height) {
@@ -742,19 +754,29 @@
     // Only what sits at its offset from the edge: stuck, not scrolling past.
     const distance = side === 'top' ? rect.top : innerHeight - rect.bottom;
     if (Math.abs(distance - offset) > 1) return;
-    // Full-window overlays (dialogs, backdrops) would only be pushed off screen.
-    if (rect.height > innerHeight - 2 * height) return;
     const sticky = css.position === 'sticky';
-    const property = sticky ? side : 'translate';
-    shifted.set(el, [property, el.style.getPropertyValue(property), el.style.getPropertyPriority(property)]);
-    const value = sticky ? `${offset + height}px` : `0 ${side === 'bottom' ? -height : height}px`;
-    el.style.setProperty(property, value, 'important');
+    const fillsWindow = rect.height > innerHeight - 2 * height && rect.height <= innerHeight + 1;
+    let changes;
+    if (sticky) {
+      if (fillsWindow || rect.height > innerHeight) return;
+      changes = { [side]: `${offset + height}px` };
+    } else if (!fillsWindow) {
+      changes = { translate: `0 ${side === 'bottom' ? -height : height}px` };
+    } else {
+      // Keep the gap it leaves now, so it still fits when the window is resized.
+      changes = { height: `calc(100% - ${innerHeight - rect.height + height}px)` };
+      if (side === 'top') changes.top = `${offset + height}px`;
+    }
+    shifted.set(el, Object.keys(changes).map((p) => [p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)]));
+    for (const [property, value] of Object.entries(changes)) el.style.setProperty(property, value, 'important');
   }
 
   function unshiftFixed() {
-    for (const [el, [property, value, priority]] of shifted) {
-      if (value) el.style.setProperty(property, value, priority);
-      else el.style.removeProperty(property);
+    for (const [el, saved] of shifted) {
+      for (const [property, value, priority] of saved) {
+        if (value) el.style.setProperty(property, value, priority);
+        else el.style.removeProperty(property);
+      }
     }
     shifted.clear();
   }
