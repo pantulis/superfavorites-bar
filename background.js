@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = {
   position: 'top',
   pushContent: true,
   showTitles: true,
+  openInNewTab: false,
 };
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -165,9 +166,11 @@ async function addPinned(msg) {
 // Dragging a favorites folder from the browser's own favorites bar hands the
 // page only the addresses of every favorite inside it, subfolders flattened,
 // with no titles or folder names. Since they are the user's own favorites, find
-// the folder they came from and copy it; otherwise add the links one by one,
-// titled after an existing favorite with the same address.
-async function addDropped({ links, parentId, index }) {
+// the folder they came from and copy it; otherwise add the links one by one.
+// A link dragged from the address bar comes without a title too: those are
+// titled after a tab showing the page (the sender's first), or else an
+// existing favorite with the same address.
+async function addDropped({ links, parentId, index }, sender) {
   parentId ??= await resolveFolderId();
   const [root] = await chrome.bookmarks.getTree();
   const urls = links.map((l) => l.url).join('\n');
@@ -183,21 +186,29 @@ async function addDropped({ links, parentId, index }) {
     return null;
   };
   const source = links.length > 1 && findFolder(root);
-  if (source) return copyFolder(source, parentId, index);
+  if (source) return [await copyFolder(source, parentId, index)];
 
+  const created = [];
   for (const [i, { url, title }] of links.entries()) {
-    const known = title === url && (await chrome.bookmarks.search({ url }).catch(() => []))[0];
-    await chrome.bookmarks.create({ parentId, index: index === undefined ? undefined : index + i, title: known?.title || title, url });
+    const known = title === url && ((await tabTitle(url, sender)) || (await chrome.bookmarks.search({ url }).catch(() => []))[0]?.title);
+    created.push(await chrome.bookmarks.create({ parentId, index: index === undefined ? undefined : index + i, title: known || title, url }));
   }
+  return created;
 }
 
+async function tabTitle(url, sender) {
+  const tabs = (await chrome.tabs.query({})).filter((t) => t.title && t.title !== t.url && tabMatch(t.url, url) === 2);
+  return (tabs.find((t) => t.id === sender.tab?.id) ?? tabs.find((t) => t.windowId === sender.tab?.windowId) ?? tabs[0])?.title;
+}
+
+// The copy is returned with its contents, so the bar can show it right away.
 async function copyFolder(folder, parentId, index) {
   const copy = await chrome.bookmarks.create({ parentId, index, title: folder.title });
+  const children = [];
   for (const c of folder.children ?? []) {
-    if (c.url) await chrome.bookmarks.create({ parentId: copy.id, title: c.title, url: c.url });
-    else await copyFolder(c, copy.id);
+    children.push(c.url ? await chrome.bookmarks.create({ parentId: copy.id, title: c.title, url: c.url }) : await copyFolder(c, copy.id));
   }
-  return copy;
+  return { ...copy, children };
 }
 
 // A tab matches if its address is the same (ignoring #fragment and a trailing
@@ -263,8 +274,12 @@ async function tidyApply({ close = [], add = [] }) {
   return { closed: close.length, added: add.length };
 }
 
-async function focusOrOpen(url, sender) {
-  const score = (tab) => tabMatch(tab.url, url);
+// With `exact`, only a tab at the same address counts, not one under it.
+async function focusOrOpen(url, sender, exact = false) {
+  const score = (tab) => {
+    const match = tabMatch(tab.url, url);
+    return exact && match < 2 ? 0 : match;
+  };
   const windowId = sender.tab?.windowId;
   const [best] = (await chrome.tabs.query({}))
     .filter(score)
@@ -624,7 +639,7 @@ async function handleMessage(msg, sender) {
         url: msg.url,
       });
     case 'addDropped':
-      return addDropped(msg);
+      return addDropped(msg, sender);
     case 'createFolder':
       return chrome.bookmarks.create({
         parentId: msg.parentId ?? (await resolveFolderId()),
@@ -642,7 +657,7 @@ async function handleMessage(msg, sender) {
     case 'tidyApply':
       return tidyApply(msg);
     case 'focusOrOpen':
-      return focusOrOpen(msg.url, sender);
+      return focusOrOpen(msg.url, sender, msg.exact);
     case 'addSeparator':
       return chrome.bookmarks.create({
         parentId: msg.parentId ?? (await resolveFolderId()),

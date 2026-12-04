@@ -454,7 +454,7 @@
   async function load() {
     if (!chrome.runtime?.id) return teardown();
     settings = await readSettings();
-    tree = settings.tree ?? null;
+    if (!localEdits) tree = settings.tree ?? null;
     if (!tree) send({ type: 'refresh' });
     pinned = tree?.children.find((n) => n.pinned) ?? null;
     if ('others' in settings) {
@@ -501,6 +501,10 @@
     frame.addEventListener('load', () => frame.focus());
   }
 
+  // Sites installed as apps (PWAs) run in their own window, without the
+  // browser's toolbars, so the bar stays out of those too.
+  const appWindow = matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)');
+
   function render() {
     closeMenus();
     iconTheme = iconThemes.THEMES[settings.iconTheme] ? settings.iconTheme : iconThemes.DEFAULT;
@@ -510,7 +514,7 @@
     addBtn.replaceChildren(icon('add'));
     tidyBtn.replaceChildren(icon('tidy'));
 
-    const visible = settings.enabled !== false && !document.fullscreenElement;
+    const visible = settings.enabled !== false && !document.fullscreenElement && !appWindow.matches;
     bar.hidden = !visible;
     bar.className = ['bar', settings.position === 'bottom' ? 'bottom' : 'top', settings.showTitles === false && 'icons-only']
       .filter(Boolean)
@@ -567,7 +571,14 @@
     } else if (node.url) {
       el = h('a', { className: 'item', title: `${node.title}\n${node.url}` }, favicon(node.url), label(node.title || node.url));
       if (!node.url.startsWith('javascript:')) el.href = node.url;
-      el.addEventListener('click', () => closeMenus());
+      el.addEventListener('click', (e) => {
+        closeMenus();
+        // Settings → Open favorites in a new tab: switch to a tab already at
+        // that address, or open one. Modifier clicks keep their usual meaning.
+        if (settings.openInNewTab !== true || !el.href || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        e.preventDefault();
+        send({ type: 'focusOrOpen', url: node.url, exact: true });
+      });
       if (depth > 0) el.addEventListener('mouseenter', () => !contextMenuOpen() && closeMenus(depth));
     } else {
       el = h('button', { className: 'item', title: node.title }, icon('folder'), label(node.title));
@@ -880,7 +891,7 @@
 
   function addCurrentPage(where = { parentId: workspace?.id }) {
     if (!where.parentId) return editWorkspace(null);
-    send({ type: 'add', title: document.title || location.href, url: location.href, ...where });
+    change({ type: 'add', title: document.title || location.href, url: location.href, ...where }).then(showCreated);
   }
 
   // Shows a right-click menu as menus[depth], over any drop-downs below that.
@@ -895,7 +906,7 @@
   function openContextMenu(el, x, y) {
     const node = el?.node;
     if (isSeparator(node)) {
-      const remove = () => send({ type: 'remove', id: node.id });
+      const remove = () => removeNode(node.id);
       return showContextMenu([['Delete separator', remove], null, ['Settings…', () => openSettings()]], el.depth, x, y);
     }
     const isFolder = node && !node.url;
@@ -912,19 +923,19 @@
     // New things go inside a folder, right after a favorite, or at the end of the workspace.
     const where = isFolder ? { parentId: node.id } : node ? { parentId: el.parent.id, index: el.index + 1 } : { parentId: workspace?.id };
     actions.push([isFolder ? 'Add this page here' : 'Add this page', () => addCurrentPage(where)]);
-    if (!node) actions.push(['Pin this page', () => send({ type: 'pin', title: document.title || location.href, url: location.href })]);
+    if (!node) actions.push(['Pin this page', () => change({ type: 'pin', title: document.title || location.href, url: location.href }).then(showCreated)]);
     // Pinned favorites are shown as icons only, so no folders there.
     actions.push([isFolder ? 'New folder inside…' : 'New folder…', () => {
       const title = prompt('Folder name', 'New folder');
-      if (title) send({ type: 'createFolder', title, ...where });
+      if (title) change({ type: 'createFolder', title, ...where }).then(showCreated);
     }, !where.parentId || el?.isPin]);
-    actions.push(['Add separator', () => send({ type: 'addSeparator', ...where }), !where.parentId]);
+    actions.push(['Add separator', () => change({ type: 'addSeparator', ...where }).then(showCreated), !where.parentId]);
     if (!node) actions.push(['New sticky folder…', () => editWorkspace(null, { sticky: true }), false, { dialog: true }]);
 
     if (node && el.isSticky) {
       actions.push(null);
       actions.push(['Edit sticky folder…', () => editWorkspace(node), false, { dialog: true }]);
-      actions.push(['Turn into workspace', () => send({ type: 'setSticky', id: node.id, sticky: false })]);
+      actions.push(['Turn into workspace', () => setSticky(node, false)]);
       actions.push(['Delete sticky folder', () => deleteWorkspace(node)]);
     }
 
@@ -932,25 +943,33 @@
     if (node && !el.isOthers && !el.isSticky) {
       actions.push(null);
       if (el.isPin) {
-        actions.push(['Unpin', () => send({ type: 'move', id: node.id, parentId: workspace?.id }), !workspace]);
+        actions.push(['Unpin', () => moveNode(node.id, workspace?.id), !workspace]);
       } else if (!isFolder) {
-        actions.push(['Pin', () => send({ type: 'pin', id: node.id })]);
+        actions.push(['Pin', () => moveNode(node.id, pinned?.id, undefined, { type: 'pin', id: node.id })]);
       }
-      if (!inOthers) actions.push([`Move to ${settings.othersInfo?.title || OTHERS_NAME}`, () => send({ type: 'toOtherFavorites', id: node.id })]);
+      if (!inOthers) {
+        const toOthers = () => moveNode(node.id, settings.othersInfo?.id, undefined, { type: 'toOtherFavorites', id: node.id });
+        actions.push([`Move to ${settings.othersInfo?.title || OTHERS_NAME}`, toOthers]);
+      }
       // Leave out the workspace the item is already in.
       const moveTargets = () =>
         workspaces.map((ws) => {
           const { name } = parseWorkspace(ws.title);
-          const move = () => send({ type: 'move', id: node.id, parentId: ws.id });
+          const move = () => moveNode(node.id, ws.id);
           return [name || '(untitled)', move, inWorkspace && ws === workspace, { icon: workspaceIcon(ws) }];
         });
       actions.push(['Move to workspace', null, !workspaces.length || (inWorkspace && workspaces.length < 2), { submenu: moveTargets }]);
       // Moves the folder up beside the workspaces, so it shows in all of them.
-      if (isFolder && !inOthers) actions.push(['Make sticky folder', () => send({ type: 'makeSticky', id: node.id })]);
+      if (isFolder && !inOthers) {
+        actions.push(['Make sticky folder', () => {
+          node.sticky = true;
+          moveNode(node.id, tree.id, undefined, { type: 'makeSticky', id: node.id });
+        }]);
+      }
       actions.push(['Edit…', () => editNode(node, el.parent), false, { dialog: true }]);
       actions.push(['Delete', () => {
         if (!isFolder || confirm(`Delete the folder "${node.title}" and everything in it?`)) {
-          send({ type: 'remove', id: node.id, folder: isFolder });
+          removeNode(node.id, isFolder);
         }
       }]);
     }
@@ -1004,7 +1023,7 @@
   function workspaceActions(ws) {
     return [
       ['Edit workspace…', () => editWorkspace(ws), false, { dialog: true }],
-      ['Turn into sticky folder', () => send({ type: 'setSticky', id: ws.id, sticky: true }), workspaces.length < 2],
+      ['Turn into sticky folder', () => setSticky(ws, true), workspaces.length < 2],
       ['Delete workspace', () => deleteWorkspace(ws), workspaces.length < 2],
     ];
   }
@@ -1014,7 +1033,107 @@
     const count = urlsIn(ws).length;
     const contents = count ? ` and its ${count} favorite${count === 1 ? '' : 's'}` : '';
     const kind = ws.sticky ? 'sticky folder' : 'workspace';
-    if (confirm(`Delete the ${kind} "${name}"${contents}?`)) send({ type: 'remove', id: ws.id, folder: true });
+    if (confirm(`Delete the ${kind} "${name}"${contents}?`)) removeNode(ws.id, true);
+  }
+
+  // --- Local changes ---------------------------------------------------------
+  // Changes made from the bar show up right away, in this page's copy of the
+  // tree, instead of when the service worker publishes the new tree a moment
+  // later. Until it does, the copy is kept over the stored tree (see load). If
+  // a change fails, the bar goes back to the stored tree.
+
+  let localEdits = false;
+
+  // Sends a change to the favorites; resolves to the service worker's result.
+  function change(msg) {
+    return send(msg).then((res) => {
+      if (res?.ok) return res.result;
+      localEdits = false;
+      load();
+    });
+  }
+
+  // [folder, index] of the node with this id, or null.
+  function locate(id, folder = tree) {
+    for (const [i, c] of (folder?.children ?? []).entries()) {
+      if (c.id === id) return [folder, i];
+      const found = locate(id, c);
+      if (found) return found;
+    }
+    return null;
+  }
+  const findNode = (id) => locate(id) ?? locate(id, others);
+  function findFolder(id) {
+    if (id === tree?.id) return tree;
+    if (id === others?.id) return others;
+    const [folder, i] = findNode(id) ?? [];
+    return folder?.children[i];
+  }
+
+  function redraw() {
+    localEdits = true;
+    workspaces = (tree?.children ?? []).filter((n) => !n.url && !n.pinned && !n.sticky);
+    if (!workspaces.includes(workspace)) workspace = workspaces[0] ?? null;
+    render();
+  }
+
+  function detach(id) {
+    const [folder, i] = findNode(id) ?? [];
+    if (!folder) return null;
+    const [node] = folder.children.splice(i, 1);
+    folder.children.forEach((c, j) => (c.index = j));
+    return node;
+  }
+
+  // Into a folder that isn't in this page's copy (Other favorites before it's
+  // read, a Pinned folder still to be made), the node just leaves the bar.
+  function attach(node, parentId, index) {
+    const folder = findFolder(parentId);
+    if (!node || !folder?.children) return;
+    folder.children.splice(index ?? folder.children.length, 0, node);
+    folder.children.forEach((c, j) => (c.index = j));
+  }
+
+  // `created` is what the service worker hands back: a new bookmark, or a list
+  // of them, folders with their contents.
+  function showCreated(created) {
+    const nodes = [created].flat().filter((n) => n?.id && !findNode(n.id)); // or the new tree is already here
+    if (!nodes.length) return;
+    for (const n of nodes) attach(n.url ? n : { children: [], ...n }, n.parentId, n.index);
+    redraw();
+  }
+
+  function showEdited(id, { title, url, parentId }) {
+    const [folder, i] = findNode(id) ?? [];
+    if (!folder) return;
+    const node = folder.children[i];
+    node.title = title;
+    if (url !== undefined) node.url = url;
+    if (parentId !== folder.id) attach(detach(id), parentId);
+    redraw();
+  }
+
+  // `msg` is what does the move: a plain move unless given.
+  function moveNode(id, parentId, index, msg = { type: 'move', id, parentId, index }) {
+    change(msg);
+    const [folder, i] = findNode(id) ?? [];
+    if (!folder) return;
+    // Like chrome.bookmarks.move, an index in the same folder counts the node itself.
+    if (folder.id === parentId && index > i) index--;
+    attach(detach(id), parentId, index);
+    redraw();
+  }
+
+  function setSticky(node, sticky) {
+    change({ type: 'setSticky', id: node.id, sticky });
+    node.sticky = sticky;
+    redraw();
+  }
+
+  function removeNode(id, folder = false) {
+    change({ type: 'remove', id, folder });
+    detach(id);
+    redraw();
   }
 
   // Dialog to create a workspace or sticky folder (ws = null) or change its
@@ -1179,8 +1298,16 @@
       }
       const title = iconUrl || !chosen ? name : `${chosen} ${name}`;
       close();
-      const res = await send({ type: 'saveWorkspace', id: ws?.id, parentId: tree?.id, title, iconUrl, color, sticky });
-      if (!ws && !sticky && res?.result) selectWorkspace(res.result.id);
+      const saved = await change({ type: 'saveWorkspace', id: ws?.id, parentId: tree?.id, title, iconUrl, color, sticky });
+      if (!saved) return;
+      let node = findFolder(saved.id);
+      if (!node) attach((node = { ...saved, children: [] }), saved.parentId, saved.index);
+      Object.assign(node, { title, icon: iconUrl || undefined, color: color || undefined, sticky });
+      if (!ws && !sticky) {
+        workspace = node;
+        selectWorkspace(saved.id);
+      }
+      redraw();
     });
 
     nameInput.focus();
@@ -1336,6 +1463,7 @@
         return;
       }
       close();
+      showEdited(node.id, { title: nameInput.value.trim(), url, parentId: picker.value });
     });
 
     picker.reveal();
@@ -1828,12 +1956,9 @@
     e.preventDefault();
     e.stopPropagation();
     const { parentId, index } = target;
-    if (node) {
-      send({ type: 'move', id: node.id, parentId, index });
-      return;
-    }
+    if (node) return moveNode(node.id, parentId, index);
     const links = draggedLinks(e.dataTransfer);
-    if (links.length) send({ type: 'addDropped', links, parentId, index });
+    if (links.length) change({ type: 'addDropped', links, parentId, index }).then(showCreated);
   });
 
   root.addEventListener('dragend', endDrag);
@@ -1890,6 +2015,7 @@
     }
   }, true);
   document.addEventListener('fullscreenchange', render);
+  appWindow.addEventListener('change', render);
   addEventListener('blur', () => closeMenus());
   addEventListener('resize', () => {
     closeMenus();
@@ -1902,6 +2028,7 @@
   const IGNORED = ['folderId', 'others', 'recentWorkspaces']; // read by the service worker / lazily / the start page
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if ('tree' in changes) localEdits = false;
     if ('others' in changes && othersRead) {
       others = changes.others.newValue ?? null;
       othersRead = Promise.resolve(others);

@@ -5,7 +5,7 @@ if (mode === 'popup' || mode === 'dialog') document.documentElement.classList.ad
 
 const TYPOGRAPHY = { fontFamily: '', fontSize: '12', fontWeight: '400', fontStretch: 'normal', letterSpacing: 'normal', textCase: 'normal' };
 const DEFAULTS = {
-  enabled: true, position: 'top', pushContent: true, showTitles: true,
+  enabled: true, position: 'top', pushContent: true, showTitles: true, openInNewTab: false,
   showOpenDots: true, showUnreadDots: true, showUnreadCounts: true, tuckPins: false, switcherZoom: '1', ...TYPOGRAPHY,
 };
 const status = document.getElementById('status');
